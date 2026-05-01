@@ -24,9 +24,16 @@ class SpatialBoids:
     2. Vectorised NumPy → batch operations, no inner Python loop per neighbour
     3. Symplectic Euler → better energy conservation than Forward Euler
     4. Adaptive dt      → prevents numerical blow-up at high density
+
+    Args:
+        cell_size: Grid cell size in world units. Optimal = perception_radius.
+                   Larger cells → more candidates per query (slower, approaches O(n²)).
+                   Smaller cells → fewer candidates but more cells to check.
+                   Defaults to perception_radius (60.0).
     """
 
-    def __init__(self, n: int, width: float = 800, height: float = 600, seed: int = 42):
+    def __init__(self, n: int, width: float = 800, height: float = 600,
+                 seed: int = 42, cell_size: float = None):
         rng = np.random.default_rng(seed)
         self.n = n
         self.width = width
@@ -34,8 +41,10 @@ class SpatialBoids:
 
         self.positions = rng.uniform([0, 0], [width, height], (n, 2))
         angles = rng.uniform(0, 2 * np.pi, n)
-        speed = rng.uniform(1.5, 3.0, n)
-        self.velocities = np.stack([np.cos(angles) * speed, np.sin(angles) * speed], axis=1)
+        speed  = rng.uniform(1.5, 3.0, n)
+        self.velocities = np.stack(
+            [np.cos(angles) * speed, np.sin(angles) * speed], axis=1
+        )
 
         self.max_speed = 4.0
         self.min_speed = 1.0
@@ -43,11 +52,13 @@ class SpatialBoids:
         self.separation_radius = 20.0
 
         self.w_separation = 1.5
-        self.w_alignment = 1.0
-        self.w_cohesion = 1.0
+        self.w_alignment  = 1.0
+        self.w_cohesion   = 1.0
+
+        self.cell_size = cell_size if cell_size is not None else self.perception_radius
 
         self.grid = SpatialHash(
-            cell_size=self.perception_radius,
+            cell_size=self.cell_size,
             width=width,
             height=height,
         )
@@ -56,9 +67,18 @@ class SpatialBoids:
         self.min_dt = 0.02
         self.last_frame_time = 0.0
 
+    def set_cell_size(self, cell_size: float):
+        """Hot-swap the grid cell size (rebuilds the SpatialHash)."""
+        self.cell_size = float(cell_size)
+        self.grid = SpatialHash(
+            cell_size=self.cell_size,
+            width=self.width,
+            height=self.height,
+        )
+
     def _adaptive_dt(self) -> float:
         max_v = float(np.linalg.norm(self.velocities, axis=1).max()) + 1e-9
-        safe = 0.5 * self.perception_radius / max_v
+        safe  = 0.5 * self.perception_radius / max_v
         return float(np.clip(safe, self.min_dt, self.max_dt))
 
     def _wrap_diff(self, d: np.ndarray) -> np.ndarray:
@@ -78,8 +98,10 @@ class SpatialBoids:
         sr2 = self.separation_radius ** 2
 
         for i in range(self.n):
-            cands = np.array(self.grid.query_neighbors(
-                self.positions[i, 0], self.positions[i, 1]), dtype=np.intp)
+            cands = np.array(
+                self.grid.query_neighbors(self.positions[i, 0], self.positions[i, 1]),
+                dtype=np.intp,
+            )
             cands = cands[cands != i]
             if cands.size == 0:
                 continue
@@ -93,19 +115,22 @@ class SpatialBoids:
 
             if near_mask.any():
                 nd = diffs[near_mask]
-                acc[i] += (self.velocities[cands[near_mask]].mean(axis=0)
-                           - self.velocities[i]) * self.w_alignment
+                acc[i] += (
+                    self.velocities[cands[near_mask]].mean(axis=0) - self.velocities[i]
+                ) * self.w_alignment
                 acc[i] += nd.mean(axis=0) * 0.01 * self.w_cohesion
 
             if close_mask.any():
-                cd = diffs[close_mask]
+                cd  = diffs[close_mask]
                 cd2 = dist2[close_mask, None] + 1e-9
                 acc[i] -= (cd / cd2).sum(axis=0) * self.w_separation
 
         # Symplectic Euler
         self.velocities += acc * dt
         speeds = np.linalg.norm(self.velocities, axis=1, keepdims=True)
-        self.velocities *= np.clip(speeds, self.min_speed, self.max_speed) / (speeds + 1e-9)
+        self.velocities *= (
+            np.clip(speeds, self.min_speed, self.max_speed) / (speeds + 1e-9)
+        )
         self.positions  += self.velocities * dt
         self.positions[:, 0] %= self.width
         self.positions[:, 1] %= self.height

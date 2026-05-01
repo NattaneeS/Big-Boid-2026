@@ -1,7 +1,7 @@
 """
-baseline.py — Naïve Boids Simulation (Reynolds 1987)
-Neighbor search: O(n²) per frame
-Integration: Forward Euler
+baseline.py — Naïve Boids (Baseline)
+All-pairs O(n²) neighbour search + Forward Euler integration.
+Used as the performance reference against the spatial-hash proposed approach.
 """
 
 import numpy as np
@@ -10,8 +10,9 @@ import time
 
 class NaiveBoids:
     """
-    Classic Boids with brute-force neighbor search.
-    Time complexity: O(n²) per frame (checks every pair).
+    Baseline Boids simulation.
+    - Neighbour search: brute-force all-pairs  → O(n²) per frame
+    - Integration:      Forward Euler
     """
 
     def __init__(self, n: int, width: float = 800, height: float = 600, seed: int = 42):
@@ -20,84 +21,77 @@ class NaiveBoids:
         self.width = width
         self.height = height
 
-        # State: positions and velocities
         self.positions = rng.uniform([0, 0], [width, height], (n, 2))
         angles = rng.uniform(0, 2 * np.pi, n)
-        speed = rng.uniform(1.5, 3.0, n)
-        self.velocities = np.stack([np.cos(angles) * speed, np.sin(angles) * speed], axis=1)
+        speed  = rng.uniform(1.5, 3.0, n)
+        self.velocities = np.stack(
+            [np.cos(angles) * speed, np.sin(angles) * speed], axis=1
+        )
 
-        # Boids parameters
         self.max_speed = 4.0
         self.min_speed = 1.0
-        self.perception_radius = 60.0
-        self.separation_radius = 20.0
+        self.perception_radius  = 60.0
+        self.separation_radius  = 20.0
 
-        # Rule weights
         self.w_separation = 1.5
-        self.w_alignment = 1.0
-        self.w_cohesion = 1.0
+        self.w_alignment  = 1.0
+        self.w_cohesion   = 1.0
 
-        # Stats
+        self.dt = 0.1
         self.last_frame_time = 0.0
 
-    def _get_neighbors(self, i: int):
-        """Naïve O(n) neighbor search for boid i (called n times → O(n²) total)."""
-        diffs = self.positions - self.positions[i]
-        # Wrap-around distance
-        diffs[:, 0] = np.where(diffs[:, 0] > self.width / 2, diffs[:, 0] - self.width, diffs[:, 0])
-        diffs[:, 0] = np.where(diffs[:, 0] < -self.width / 2, diffs[:, 0] + self.width, diffs[:, 0])
-        diffs[:, 1] = np.where(diffs[:, 1] > self.height / 2, diffs[:, 1] - self.height, diffs[:, 1])
-        diffs[:, 1] = np.where(diffs[:, 1] < -self.height / 2, diffs[:, 1] + self.height, diffs[:, 1])
-        dists = np.linalg.norm(diffs, axis=1)
-        mask = (dists < self.perception_radius) & (dists > 0)
-        close_mask = (dists < self.separation_radius) & (dists > 0)
-        return mask, close_mask, diffs, dists
+    def _wrap_diff(self, d: np.ndarray) -> np.ndarray:
+        """Shortest-path difference under toroidal (wrap-around) boundary."""
+        d[:, 0] -= self.width  * np.round(d[:, 0] / self.width)
+        d[:, 1] -= self.height * np.round(d[:, 1] / self.height)
+        return d
 
-    def step(self, dt: float = 0.1) -> float:
-        """Update all boids one timestep. Returns elapsed wall-clock time (ms)."""
+    def step(self, dt: float = None) -> float:
+        """Advance one timestep. Returns elapsed wall-clock ms."""
         t0 = time.perf_counter()
+        if dt is None:
+            dt = self.dt
 
-        new_velocities = self.velocities.copy()
+        pr2 = self.perception_radius ** 2
+        sr2 = self.separation_radius ** 2
+
+        acc = np.zeros((self.n, 2))
 
         for i in range(self.n):
-            mask, close_mask, diffs, dists = self._get_neighbors(i)
+            diffs = self.positions - self.positions[i]   # (n, 2)
+            self._wrap_diff(diffs)
+            dist2 = (diffs ** 2).sum(axis=1)             # (n,)
 
-            steer = np.zeros(2)
+            # Exclude self
+            near_mask  = (dist2 < pr2) & (dist2 > 0)
+            close_mask = (dist2 < sr2) & (dist2 > 0)
 
-            # --- Separation ---
+            if near_mask.any():
+                # Alignment: steer toward average velocity of neighbours
+                acc[i] += (
+                    self.velocities[near_mask].mean(axis=0) - self.velocities[i]
+                ) * self.w_alignment
+                # Cohesion: steer toward centre of mass of neighbours
+                acc[i] += diffs[near_mask].mean(axis=0) * 0.01 * self.w_cohesion
+
             if close_mask.any():
-                close_diffs = diffs[close_mask]
-                close_dists = dists[close_mask, None] + 1e-9
-                steer -= (close_diffs / close_dists).sum(axis=0) * self.w_separation
-
-            # --- Alignment ---
-            if mask.any():
-                avg_vel = self.velocities[mask].mean(axis=0)
-                steer += (avg_vel - self.velocities[i]) * self.w_alignment
-
-                # --- Cohesion ---
-                avg_pos = self.positions[mask].mean(axis=0)
-                to_center = avg_pos - self.positions[i]
-                steer += to_center * 0.01 * self.w_cohesion
-
-            new_velocities[i] += steer * dt
-
-        # Clamp speed
-        speeds = np.linalg.norm(new_velocities, axis=1, keepdims=True)
-        speeds = np.clip(speeds, self.min_speed, self.max_speed)
-        norms = np.linalg.norm(new_velocities, axis=1, keepdims=True) + 1e-9
-        self.velocities = new_velocities / norms * speeds
+                # Separation: steer away from too-close neighbours
+                cd  = diffs[close_mask]
+                cd2 = dist2[close_mask, None] + 1e-9
+                acc[i] -= (cd / cd2).sum(axis=0) * self.w_separation
 
         # Forward Euler integration
+        self.velocities += acc * dt
+        speeds = np.linalg.norm(self.velocities, axis=1, keepdims=True)
+        self.velocities *= (
+            np.clip(speeds, self.min_speed, self.max_speed) / (speeds + 1e-9)
+        )
         self.positions += self.velocities * dt
-
-        # Wrap around borders
         self.positions[:, 0] %= self.width
         self.positions[:, 1] %= self.height
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        self.last_frame_time = elapsed_ms
-        return elapsed_ms
+        self.last_frame_time = (time.perf_counter() - t0) * 1000
+        return self.last_frame_time
 
     def get_state(self):
         return self.positions.copy(), self.velocities.copy()
